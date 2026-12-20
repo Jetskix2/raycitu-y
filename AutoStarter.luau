@@ -627,10 +627,22 @@ Module:CreateModule("AutoLevel", function(Module)
     local AutoLevel = {}
 
     AutoLevel.LastActionClock = 0
-    AutoLevel.LastAutoDriveTarget = nil
     AutoLevel.NextTalkClock = {}
     AutoLevel.LastBoardingQuest = nil
     AutoLevel.BoardingStartedClock = 0
+    AutoLevel.LastStateClock = 0
+    AutoLevel.CachedServerLevel = nil
+    AutoLevel.CachedRoadFightState = nil
+    AutoLevel.StatusLabel = nil
+    AutoLevel.LastStatusText = nil
+    AutoLevel.RoutePoints = nil
+    AutoLevel.RouteIndex = 1
+    AutoLevel.RouteTarget = nil
+    AutoLevel.RouteBuiltClock = 0
+    AutoLevel.LastMovePos = nil
+    AutoLevel.LastMoveClock = 0
+    AutoLevel.ReverseUntil = 0
+    AutoLevel.ReverseSteer = 1
 
     AutoLevel.FallbackRoadFights = {
         Delix = {
@@ -666,7 +678,7 @@ Module:CreateModule("AutoLevel", function(Module)
     local CachedRoadFightData = nil
     local CachedQuestRequest = nil
     local CachedRoadFightRequest = nil
-    local CachedAutoDrive = nil
+    local CachedNavigation = nil
 
     function AutoLevel:GetQuestFolder()
         if CachedQuestFolder and CachedQuestFolder.Parent then
@@ -743,25 +755,29 @@ Module:CreateModule("AutoLevel", function(Module)
         return CachedRoadFightRequest
     end
 
-    function AutoLevel:GetAutoDrive()
-        if CachedAutoDrive then
-            return CachedAutoDrive
+    function AutoLevel:GetNavigation()
+        if shared.RaycityNavigation then
+            return shared.RaycityNavigation
+        end
+
+        if CachedNavigation then
+            return CachedNavigation
         end
 
         local RaycityUi = ReplicatedStorage:FindFirstChild("RaycityUi")
-        local AutoDriveModule = RaycityUi and RaycityUi:FindFirstChild("AutoDrive")
+        local NavigationModule = RaycityUi and RaycityUi:FindFirstChild("Navigation")
 
-        if not AutoDriveModule then
+        if not NavigationModule then
             return nil
         end
 
-        local IsSuccess, Result = pcall(require, AutoDriveModule)
+        local IsSuccess, Result = pcall(require, NavigationModule)
 
         if IsSuccess and type(Result) == "table" then
-            CachedAutoDrive = Result
+            CachedNavigation = Result
         end
 
-        return CachedAutoDrive
+        return CachedNavigation
     end
 
     function AutoLevel:GetCarAndRoot()
@@ -785,20 +801,138 @@ Module:CreateModule("AutoLevel", function(Module)
         return Car, Root
     end
 
+    function AutoLevel:RefreshRoadFightState(Force)
+        local Now = os.clock()
+
+        if not Force and self.CachedRoadFightState and Now - self.LastStateClock < 15 then
+            return
+        end
+
+        if not Force and Now - self.LastStateClock < 5 then
+            return
+        end
+
+        local RoadFightRequest = self:GetRoadFightRequest()
+
+        if not RoadFightRequest then
+            return
+        end
+
+        self.LastStateClock = Now
+
+        local IsOk, Res = pcall(RoadFightRequest.InvokeServer, RoadFightRequest, {
+            op = "state",
+        })
+
+        if IsOk and type(Res) == "table" and Res.ok then
+            if type(Res.state) == "table" then
+                self.CachedRoadFightState = Res.state
+            end
+
+            if type(Res.level) == "number" and Res.level > 0 then
+                self.CachedServerLevel = Res.level
+            end
+        end
+    end
+
     function AutoLevel:GetPlayerLevel()
         local LevelAttr = LocalPlayer:GetAttribute("RaycityPlayerLv")
 
-        if type(LevelAttr) == "number" then
+        if type(LevelAttr) == "number" and LevelAttr > 0 then
             return LevelAttr
+        end
+
+        local WorldLevelAttr = workspace:GetAttribute("RaycityPlayerLevel")
+
+        if type(WorldLevelAttr) == "number" and WorldLevelAttr > 0 and WorldLevelAttr < 255 then
+            return WorldLevelAttr
         end
 
         local FallbackAttr = LocalPlayer:GetAttribute("Level") or LocalPlayer:GetAttribute("RaycityLevel")
 
-        if type(FallbackAttr) == "number" then
+        if type(FallbackAttr) == "number" and FallbackAttr > 0 then
             return FallbackAttr
         end
 
+        self:RefreshRoadFightState(false)
+
+        if type(self.CachedServerLevel) == "number" and self.CachedServerLevel > 0 then
+            return self.CachedServerLevel
+        end
+
         return 1
+    end
+
+    function AutoLevel:GetStageLabel(PlayerLevel, MaxLevel)
+        if PlayerLevel >= MaxLevel then
+            return "Reached Max Lv"
+        end
+
+        if PlayerLevel < 13 then
+            local Mode = Settings.Lv1_13_Npc or "Auto (Delix / Doyoung)"
+
+            if Mode == "Delix Only" then
+                return "Delix Lv.4 (1-13)"
+            end
+
+            if Mode == "Doyoung Only" then
+                return "Doyoung Lv.7 (1-13)"
+            end
+
+            if PlayerLevel >= 7 then
+                return "Doyoung Lv.7 (1-13)"
+            end
+
+            return "Delix Lv.4 (1-13)"
+        end
+
+        if PlayerLevel <= 17 then
+            return "Singuk (13-17)"
+        end
+
+        local Mode = Settings.Lv18_25_Npc or "Auto (18->20)"
+
+        if Mode == "Min R" or (Mode == "Auto (18->20)" and PlayerLevel >= 20) then
+            return "Min R Lv.20 (20-25)"
+        end
+
+        return "Hongdu Lv.18 (18-25)"
+    end
+
+    function AutoLevel:UpdateStatus(PlayerLevel, StageText)
+        if not self.StatusLabel then
+            return
+        end
+
+        local Summary = string.format("Lv.%d | %s", PlayerLevel, StageText)
+
+        if self.LastStatusText ~= Summary then
+            self.LastStatusText = Summary
+            self.StatusLabel.Text = Summary
+        end
+    end
+
+    function AutoLevel:IsDelixUnlocked()
+        local RoadFightData = self:GetRoadFightData()
+
+        if not RoadFightData or not RoadFightData.byNpc or not RoadFightData.unlocked then
+            return true
+        end
+
+        self:RefreshRoadFightState(false)
+
+        if not self.CachedRoadFightState then
+            return true
+        end
+
+        local FightInfo = RoadFightData.byNpc(self.FallbackRoadFights.Delix.NpcId)
+
+        if not FightInfo then
+            return true
+        end
+
+        local IsUnlocked = RoadFightData.unlocked(self.CachedRoadFightState, FightInfo)
+        return IsUnlocked == true
     end
 
     function AutoLevel:IsCooldownReady(DelaySeconds)
@@ -809,22 +943,50 @@ Module:CreateModule("AutoLevel", function(Module)
         self.LastActionClock = os.clock()
     end
 
+    function AutoLevel:IsAutoDriveMode()
+        return (Settings.MoveMode or "Teleport") == "AutoDrive"
+    end
+
     function AutoLevel:IsBlockingScreenOpen()
+        if LocalPlayer:GetAttribute("RaycityLoadingBusy") == true then
+            return true
+        end
+
+        if LocalPlayer:GetAttribute("RaycityTutorialActive") == true then
+            return true
+        end
+
         local PlayerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
 
         if not PlayerGui then
             return true
         end
 
-        for Index, GuiName in { "RaycityCutscene", "RaycityEntryChannel", "RaycityStarterGui", "RaycityTutorial" } do
-            local Gui = PlayerGui:FindFirstChild(GuiName)
+        local CutsceneGui = PlayerGui:FindFirstChild("RaycityCutscene")
 
-            if Gui and Gui:IsA("ScreenGui") and Gui.Enabled then
+        if CutsceneGui and CutsceneGui:IsA("ScreenGui") and CutsceneGui.Enabled then
+            return true
+        end
+
+        local ChannelGui = PlayerGui:FindFirstChild("RaycityEntryChannel")
+
+        if ChannelGui and ChannelGui:IsA("ScreenGui") and ChannelGui.Enabled then
+            local ChannelPanel = ChannelGui:FindFirstChild("ChannelPanel")
+
+            if ChannelPanel and ChannelPanel.Visible then
                 return true
             end
         end
 
-        if LocalPlayer:GetAttribute("RaycityLoadingBusy") == true then
+        local StarterGui = PlayerGui:FindFirstChild("RaycityStarterGui")
+
+        if StarterGui and StarterGui:IsA("ScreenGui") and StarterGui.Enabled then
+            return true
+        end
+
+        local TutorialGui = PlayerGui:FindFirstChild("RaycityTutorial")
+
+        if TutorialGui and TutorialGui:IsA("ScreenGui") and TutorialGui.Enabled then
             return true
         end
 
@@ -883,6 +1045,188 @@ Module:CreateModule("AutoLevel", function(Module)
         end
     end
 
+    function AutoLevel:ClearDriveInputs(Car)
+        if not Car then
+            return
+        end
+
+        if Car:GetAttribute("AutoThrottle") ~= nil then
+            Car:SetAttribute("AutoThrottle", nil)
+        end
+
+        if Car:GetAttribute("AutoBrake") ~= nil then
+            Car:SetAttribute("AutoBrake", nil)
+        end
+
+        if Car:GetAttribute("AutoSteer") ~= nil then
+            Car:SetAttribute("AutoSteer", nil)
+        end
+
+        local RCDrive = shared.RCDrive
+
+        if RCDrive and RCDrive.phys then
+            RCDrive.phys.aiSteer = false
+        end
+    end
+
+    function AutoLevel:BuildRoute(StartPos, TargetPos)
+        local Navigation = self:GetNavigation()
+        local Points = nil
+
+        if Navigation then
+            if Navigation.routeLanes then
+                local IsOk, Result = pcall(Navigation.routeLanes, StartPos, TargetPos, {
+                    startFallback = true,
+                })
+
+                if IsOk and type(Result) == "table" and #Result >= 2 then
+                    Points = table.clone(Result)
+                elseif Navigation.snapToRoad then
+                    local IsSnapOk, SnappedPos = pcall(Navigation.snapToRoad, StartPos, {
+                        level = 65535,
+                    })
+
+                    if IsSnapOk and typeof(SnappedPos) == "Vector3" then
+                        local IsRetryOk, RetryResult = pcall(Navigation.routeLanes, SnappedPos, TargetPos, {
+                            startFallback = true,
+                        })
+
+                        if IsRetryOk and type(RetryResult) == "table" and #RetryResult >= 2 then
+                            Points = table.clone(RetryResult)
+                        end
+                    end
+                end
+            end
+
+            if (not Points or #Points < 2) and Navigation.route then
+                local IsRouteOk, RouteResult = pcall(Navigation.route, StartPos, TargetPos, {
+                    heading = Vector3.zero,
+                })
+
+                if IsRouteOk and type(RouteResult) == "table" and #RouteResult >= 2 then
+                    Points = table.clone(RouteResult)
+                end
+            end
+        end
+
+        if not Points or #Points == 0 then
+            Points = { TargetPos }
+        elseif (Points[ #Points ] - TargetPos).Magnitude > 4 then
+            table.insert(Points, TargetPos)
+        end
+
+        local StartIndex = 1
+
+        while StartIndex < #Points do
+            local Point = Points[ StartIndex ]
+            local Dist = Vector2.new(Point.X - StartPos.X, Point.Z - StartPos.Z).Magnitude
+
+            if Dist > 16 then
+                break
+            end
+
+            StartIndex += 1
+        end
+
+        self.RoutePoints = Points
+        self.RouteIndex = StartIndex
+        self.RouteTarget = TargetPos
+        self.RouteBuiltClock = os.clock()
+    end
+
+    function AutoLevel:DriveToward(Car, Root, TargetPos, ShouldStop)
+        local Now = os.clock()
+
+        if Now < self.ReverseUntil then
+            Car:SetAttribute("AutoThrottle", 0)
+            Car:SetAttribute("AutoBrake", 1)
+            Car:SetAttribute("AutoSteer", self.ReverseSteer)
+            return
+        end
+
+        local NeedRebuild = not self.RoutePoints
+            or not self.RouteTarget
+            or (self.RouteTarget - TargetPos).Magnitude > 12
+            or self.RouteIndex > #self.RoutePoints
+            or Now - self.RouteBuiltClock > 8
+
+        if NeedRebuild then
+            self:BuildRoute(Root.Position, TargetPos)
+        end
+
+        while self.RouteIndex < #self.RoutePoints do
+            local Point = self.RoutePoints[ self.RouteIndex ]
+            local DistToPoint = Vector2.new(Point.X - Root.Position.X, Point.Z - Root.Position.Z).Magnitude
+
+            if DistToPoint > 18 then
+                break
+            end
+
+            self.RouteIndex += 1
+        end
+
+        local Waypoint = self.RoutePoints[ self.RouteIndex ] or TargetPos
+        local Delta = Vector3.new(Waypoint.X - Root.Position.X, 0, Waypoint.Z - Root.Position.Z)
+        local Dir = Delta.Magnitude > 0.05 and Delta.Unit or Root.CFrame.LookVector
+        local LocalDir = Root.CFrame:VectorToObjectSpace(Dir)
+        local DotForward = -LocalDir.Z
+
+        local RawSteer = 0
+
+        if DotForward < 0.996 then
+            RawSteer = math.clamp(math.abs(LocalDir.X) * 1.5, 0.25, 1)
+        end
+
+        local Steer = LocalDir.X > 0 and -RawSteer or RawSteer
+        local RCDrive = shared.RCDrive
+        local SpeedMps = RCDrive and RCDrive.phys and RCDrive.phys.v and RCDrive.phys.v.Magnitude or 0
+        local SpeedKmh = SpeedMps * 3.6
+
+        if not self.LastMovePos or (Root.Position - self.LastMovePos).Magnitude > 3 then
+            self.LastMovePos = Root.Position
+            self.LastMoveClock = Now
+        elseif Now - self.LastMoveClock > 3.5 then
+            self.ReverseUntil = Now + 1.1
+            self.ReverseSteer = Steer >= 0 and -1 or 1
+            self.RouteTarget = nil
+            self.LastMoveClock = Now
+            Car:SetAttribute("AutoThrottle", 0)
+            Car:SetAttribute("AutoBrake", 1)
+            Car:SetAttribute("AutoSteer", self.ReverseSteer)
+            return
+        end
+
+        local DistanceToTarget = Vector2.new(TargetPos.X - Root.Position.X, TargetPos.Z - Root.Position.Z).Magnitude
+        local Throttle = 1
+        local Brake = 0
+
+        if DotForward < 0 and SpeedKmh > 25 then
+            Throttle = 0
+            Brake = 0.8
+        elseif DotForward < 0.65 and SpeedKmh > 60 then
+            Throttle = 0.35
+            Brake = 0.15
+        end
+
+        if ShouldStop and DistanceToTarget < 28 then
+            if SpeedKmh > 30 then
+                Throttle = 0
+                Brake = 0.6
+            else
+                Throttle = 0.35
+                Brake = 0
+            end
+        end
+
+        if RCDrive and RCDrive.phys then
+            RCDrive.phys.aiSteer = true
+        end
+
+        Car:SetAttribute("AutoThrottle", Throttle)
+        Car:SetAttribute("AutoBrake", Brake)
+        Car:SetAttribute("AutoSteer", Steer)
+    end
+
     function AutoLevel:MoveToPosition(TargetPos, ShouldStop, MinSpeedKmh)
         local Car, Root = self:GetCarAndRoot()
 
@@ -893,31 +1237,20 @@ Module:CreateModule("AutoLevel", function(Module)
         local Distance = Vector2.new(TargetPos.X - Root.Position.X, TargetPos.Z - Root.Position.Z).Magnitude
 
         if Distance <= 10 then
+            if ShouldStop then
+                self:ClearDriveInputs(Car)
+            end
+
             self:SetCarVelocity(Root, MinSpeedKmh, ShouldStop)
             return true
         end
 
-        local MoveMode = Settings.MoveMode or "Teleport"
-
-        if MoveMode == "AutoDrive" then
-            local AutoDrive = self:GetAutoDrive()
-
-            if AutoDrive and AutoDrive.request and AutoDrive.start then
-                local IsSameTarget = self.LastAutoDriveTarget
-                    and (self.LastAutoDriveTarget - TargetPos).Magnitude < 12
-
-                if not IsSameTarget or (AutoDrive.isActive and not AutoDrive.isActive() and AutoDrive.isPending and not AutoDrive.isPending()) then
-                    local IsRequested = pcall(AutoDrive.request, TargetPos, { source = "automove" })
-
-                    if IsRequested then
-                        pcall(AutoDrive.start)
-                        self.LastAutoDriveTarget = TargetPos
-                    end
-                end
-
-                return false
-            end
+        if self:IsAutoDriveMode() then
+            self:DriveToward(Car, Root, TargetPos, ShouldStop)
+            return false
         end
+
+        self:ClearDriveInputs(Car)
 
         local LookDir = Vector3.new(TargetPos.X - Root.Position.X, 0, TargetPos.Z - Root.Position.Z)
 
@@ -955,6 +1288,7 @@ Module:CreateModule("AutoLevel", function(Module)
             self:SetCarVelocity(UpdatedRoot, MinSpeedKmh, ShouldStop)
         end
 
+        self:MarkAction()
         return false
     end
 
@@ -1052,12 +1386,11 @@ Module:CreateModule("AutoLevel", function(Module)
             return true
         end
 
-        if not self:IsCooldownReady(0.45) then
+        if not self:IsAutoDriveMode() and not self:IsCooldownReady(0.45) then
             return true
         end
 
         local IsAtDest = self:MoveToPosition(TargetPos, ShouldStop, MinSpeedKmh)
-        self:MarkAction()
 
         if IsAtDest then
             task.wait(0.25)
@@ -1095,7 +1428,12 @@ Module:CreateModule("AutoLevel", function(Module)
 
         if Distance > 20 then
             self:MoveToPosition(NpcPos, true, 0)
-            self:MarkAction()
+            return true
+        end
+
+        self:ClearDriveInputs(Car)
+
+        if not self:IsCooldownReady(0.8) then
             return true
         end
 
@@ -1237,7 +1575,12 @@ Module:CreateModule("AutoLevel", function(Module)
 
                 if Distance > 20 then
                     self:MoveToPosition(Candidate.Position, true, 0)
-                    self:MarkAction()
+                    return true
+                end
+
+                self:ClearDriveInputs(Car)
+
+                if not self:IsCooldownReady(0.8) then
                     return true
                 end
 
@@ -1275,7 +1618,7 @@ Module:CreateModule("AutoLevel", function(Module)
         return false
     end
 
-    function AutoLevel:ProcessLv1To13()
+    function AutoLevel:ProcessLv1To13(PlayerLevel)
         local Mode = Settings.Lv1_13_Npc or "Auto (Delix / Doyoung)"
 
         if Mode == "Delix Only" then
@@ -1286,7 +1629,21 @@ Module:CreateModule("AutoLevel", function(Module)
             return self:TryRoadFightNpc(self.FallbackRoadFights.Doyoung.NpcId, self.FallbackRoadFights.Doyoung.Position)
         end
 
-        if self:TryRoadFightNpc(self.FallbackRoadFights.Delix.NpcId, self.FallbackRoadFights.Delix.Position) then
+        local IsDelixOpen = self:IsDelixUnlocked()
+
+        if PlayerLevel >= 7 then
+            if self:TryRoadFightNpc(self.FallbackRoadFights.Doyoung.NpcId, self.FallbackRoadFights.Doyoung.Position) then
+                return true
+            end
+
+            if IsDelixOpen then
+                return self:TryRoadFightNpc(self.FallbackRoadFights.Delix.NpcId, self.FallbackRoadFights.Delix.Position)
+            end
+
+            return false
+        end
+
+        if IsDelixOpen and self:TryRoadFightNpc(self.FallbackRoadFights.Delix.NpcId, self.FallbackRoadFights.Delix.Position) then
             return true
         end
 
@@ -1310,19 +1667,24 @@ Module:CreateModule("AutoLevel", function(Module)
             end
         end
 
-        return self:TryQuestTarget(self.QuestTargets.Hongdu)
+        if self:TryQuestTarget(self.QuestTargets.Hongdu) then
+            return true
+        end
+
+        return self:TryQuestTarget(self.QuestTargets.Singuk)
     end
 
     function AutoLevel:ProcessLeveling()
-        if not Settings.AutoLevel then
-            return false
-        end
-
-        if self:IsBlockingScreenOpen() then
-            return false
-        end
-
         local Car, Root = self:GetCarAndRoot()
+        local PlayerLevel = self:GetPlayerLevel()
+        local MaxLevel = tonumber(Settings.TargetMaxLevel) or 25
+
+        self:UpdateStatus(PlayerLevel, self:GetStageLabel(PlayerLevel, MaxLevel))
+
+        if not Settings.AutoLevel or self:IsBlockingScreenOpen() then
+            self:ClearDriveInputs(Car)
+            return false
+        end
 
         if not Car or not Root then
             return false
@@ -1334,23 +1696,21 @@ Module:CreateModule("AutoLevel", function(Module)
             return true
         end
 
-        local PlayerLevel = self:GetPlayerLevel()
-        local MaxLevel = tonumber(Settings.TargetMaxLevel) or 25
-
         if PlayerLevel >= MaxLevel then
+            self:ClearDriveInputs(Car)
             return false
         end
 
-        if not self:IsCooldownReady(0.8) then
-            return true
-        end
-
         if PlayerLevel < 13 then
-            return self:ProcessLv1To13()
+            return self:ProcessLv1To13(PlayerLevel)
         end
 
-        if PlayerLevel < 18 then
-            return self:TryQuestTarget(self.QuestTargets.Singuk)
+        if PlayerLevel <= 17 then
+            if self:TryQuestTarget(self.QuestTargets.Singuk) then
+                return true
+            end
+
+            return self:ProcessLv1To13(PlayerLevel)
         end
 
         return self:ProcessLv18To25(PlayerLevel)
@@ -1496,6 +1856,11 @@ local LevelTab = Plugins:CreateTab({ "Auto Level", "Leveling Lv 1-25", 113055182
                 return true
             end
         end)
+
+        AutoLevel.StatusLabel = Plugins:Paragraph(Section, {
+            "ID Level Status",
+            "Detected level and current target NPC",
+        }, { "Text", "Lv.-- | Waiting" })
 
         Plugins:Toggle(Section, {
             "Auto Level (Lv 1-25)",
