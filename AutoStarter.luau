@@ -38,6 +38,7 @@ Module:CreateModule("AutoStarter", function(Module)
 
     local CachedPlayerGui = nil
     local CachedEscGate = nil
+    local CachedTutorialClient = nil
 
     function AutoStarter:GetPlayerGui()
         if CachedPlayerGui and CachedPlayerGui.Parent then
@@ -67,6 +68,57 @@ Module:CreateModule("AutoStarter", function(Module)
         end
 
         return CachedEscGate
+    end
+
+    function AutoStarter:GetTutorialClient()
+        if CachedTutorialClient then
+            return CachedTutorialClient
+        end
+
+        local RaycityStarter = ReplicatedStorage:FindFirstChild("RaycityStarter")
+        local TutorialModule = RaycityStarter and RaycityStarter:FindFirstChild("TutorialClient")
+
+        if not TutorialModule then
+            return nil
+        end
+
+        local IsSuccess, Result = pcall(require, TutorialModule)
+
+        if IsSuccess and type(Result) == "table" then
+            CachedTutorialClient = Result
+        end
+
+        return CachedTutorialClient
+    end
+
+    function AutoStarter:IsTutorialActive(PlayerGui)
+        if LocalPlayer:GetAttribute("RaycityTutorialActive") == true then
+            return true
+        end
+
+        local TutorialClient = self:GetTutorialClient()
+
+        if TutorialClient and type(TutorialClient.isRunning) == "function" then
+            local IsOk, IsRunning = pcall(TutorialClient.isRunning)
+
+            if IsOk and IsRunning == true then
+                return true
+            end
+        end
+
+        local TutorialGui = PlayerGui and PlayerGui:FindFirstChild("RaycityTutorial")
+
+        if TutorialGui and TutorialGui.Enabled then
+            return true
+        end
+
+        local TutorialHud = PlayerGui and PlayerGui:FindFirstChild("RaycityTutorialHud")
+
+        if TutorialHud and TutorialHud.Enabled then
+            return true
+        end
+
+        return false
     end
 
     function AutoStarter:IsCooldownReady(DelaySeconds)
@@ -579,20 +631,15 @@ Module:CreateModule("AutoStarter", function(Module)
 
         local PlayerGui = self:GetPlayerGui()
 
-        if not PlayerGui then
+        if not PlayerGui or not self:IsTutorialActive(PlayerGui) then
             return false
         end
 
         local TutorialGui = PlayerGui:FindFirstChild("RaycityTutorial")
-
-        if not TutorialGui or not TutorialGui.Enabled then
-            return false
-        end
-
-        local SkipConfirm = TutorialGui:FindFirstChild("SkipConfirm")
+        local SkipConfirm = TutorialGui and TutorialGui:FindFirstChild("SkipConfirm")
 
         if SkipConfirm and SkipConfirm.Visible then
-            if not self:IsCooldownReady(0.8) then
+            if not self:IsCooldownReady(0.6) then
                 return true
             end
 
@@ -606,7 +653,7 @@ Module:CreateModule("AutoStarter", function(Module)
             return true
         end
 
-        if not self:IsCooldownReady(0.8) then
+        if not self:IsCooldownReady(0.6) then
             return true
         end
 
@@ -639,10 +686,18 @@ Module:CreateModule("AutoLevel", function(Module)
     AutoLevel.RouteIndex = 1
     AutoLevel.RouteTarget = nil
     AutoLevel.RouteBuiltClock = 0
+    AutoLevel.HasRoadRoute = false
     AutoLevel.LastMovePos = nil
     AutoLevel.LastMoveClock = 0
     AutoLevel.ReverseUntil = 0
     AutoLevel.ReverseSteer = 1
+    AutoLevel.NextUturnClock = 0
+    AutoLevel.SavedPartCollide = setmetatable({}, { __mode = "k" })
+    AutoLevel.OriginalKrDataHit = nil
+    AutoLevel.OriginalWallDataHit = nil
+    AutoLevel.IsKrHooked = false
+    AutoLevel.IsWallHooked = false
+    AutoLevel.IsNoClipActive = false
 
     AutoLevel.FallbackRoadFights = {
         Delix = {
@@ -958,6 +1013,10 @@ Module:CreateModule("AutoLevel", function(Module)
             return true
         end
 
+        if Module.AutoStarter and Module.AutoStarter:IsTutorialActive(PlayerGui) then
+            return true
+        end
+
         local CutsceneGui = PlayerGui:FindFirstChild("RaycityCutscene")
 
         if CutsceneGui and CutsceneGui:IsA("ScreenGui") and CutsceneGui.Enabled then
@@ -1054,38 +1113,144 @@ Module:CreateModule("AutoLevel", function(Module)
         return false
     end
 
-    function AutoLevel:BuildRoute(StartPos, TargetPos)
+    function AutoLevel:EnsureDataHitHooks()
+        if not self.IsKrHooked then
+            local KrModuleScript = ReplicatedStorage:FindFirstChild("KrCollisionBuilder")
+
+            if KrModuleScript and KrModuleScript:IsA("ModuleScript") then
+                local IsOk, KrModule = pcall(require, KrModuleScript)
+
+                if IsOk and type(KrModule) == "table" and type(KrModule.dataHit) == "function" then
+                    local Original = KrModule.dataHit
+                    self.OriginalKrDataHit = Original
+                    self.IsKrHooked = true
+
+                    KrModule.dataHit = function(...)
+                        if self.IsNoClipActive then
+                            return false
+                        end
+
+                        return Original(...)
+                    end
+                end
+            end
+        end
+
+        if not self.IsWallHooked then
+            local WallGuard = shared.RaycityWallGuard
+
+            if not WallGuard then
+                local WallScript = ReplicatedStorage:FindFirstChild("RaycityWallGuard")
+
+                if WallScript and WallScript:IsA("ModuleScript") then
+                    local IsOk, Result = pcall(require, WallScript)
+
+                    if IsOk and type(Result) == "table" then
+                        WallGuard = Result
+                    end
+                end
+            end
+
+            if type(WallGuard) == "table" and type(WallGuard.dataHit) == "function" then
+                local Original = WallGuard.dataHit
+                self.OriginalWallDataHit = Original
+                self.IsWallHooked = true
+
+                WallGuard.dataHit = function(...)
+                    if self.IsNoClipActive then
+                        return false
+                    end
+
+                    return Original(...)
+                end
+            end
+        end
+    end
+
+    function AutoLevel:SyncNoClip()
+        local Car, Root = self:GetCarAndRoot()
+
+        if not Car then
+            return
+        end
+
+        local ShouldEnable = Settings.NoClip == true and not self:IsBlockingScreenOpen()
+        self.IsNoClipActive = ShouldEnable
+
+        if ShouldEnable then
+            self:EnsureDataHitHooks()
+
+            for Index, Descendant in Car:GetDescendants() do
+                if Descendant:IsA("BasePart") then
+                    if self.SavedPartCollide[ Descendant ] == nil then
+                        self.SavedPartCollide[ Descendant ] = Descendant.CanCollide
+                    end
+
+                    if Descendant.CanCollide then
+                        Descendant.CanCollide = false
+                    end
+                end
+            end
+
+            return
+        end
+
+        for Part, WasCollidable in self.SavedPartCollide do
+            if typeof(Part) == "Instance" and Part:IsA("BasePart") and Part.Parent then
+                Part.CanCollide = WasCollidable
+            end
+        end
+
+        table.clear(self.SavedPartCollide)
+    end
+
+    function AutoLevel:TryBuildLanes(Navigation, StartPos, TargetPos, ForwardLanes)
+        if not Navigation or not Navigation.routeLanes then
+            return nil
+        end
+
+        local IsOk, Result = pcall(Navigation.routeLanes, StartPos, TargetPos, {
+            startFallback = true,
+            forwardLanes = ForwardLanes,
+            level = 65535,
+        })
+
+        if IsOk and type(Result) == "table" and #Result >= 2 then
+            return table.clone(Result)
+        end
+
+        return nil
+    end
+
+    function AutoLevel:BuildRoute(StartPos, TargetPos, HeadingVec)
         local Navigation = self:GetNavigation()
         local Points = nil
 
         if Navigation then
-            if Navigation.routeLanes then
-                local IsOk, Result = pcall(Navigation.routeLanes, StartPos, TargetPos, {
-                    startFallback = true,
+            if Navigation.startGuide then
+                pcall(Navigation.startGuide, TargetPos, { source = "automove" })
+            end
+
+            Points = self:TryBuildLanes(Navigation, StartPos, TargetPos, true)
+
+            if not Points then
+                Points = self:TryBuildLanes(Navigation, StartPos, TargetPos, false)
+            end
+
+            if not Points and Navigation.snapToRoad then
+                local IsSnapOk, SnappedPos = pcall(Navigation.snapToRoad, StartPos, {
+                    level = 65535,
                 })
 
-                if IsOk and type(Result) == "table" and #Result >= 2 then
-                    Points = table.clone(Result)
-                elseif Navigation.snapToRoad then
-                    local IsSnapOk, SnappedPos = pcall(Navigation.snapToRoad, StartPos, {
-                        level = 65535,
-                    })
-
-                    if IsSnapOk and typeof(SnappedPos) == "Vector3" then
-                        local IsRetryOk, RetryResult = pcall(Navigation.routeLanes, SnappedPos, TargetPos, {
-                            startFallback = true,
-                        })
-
-                        if IsRetryOk and type(RetryResult) == "table" and #RetryResult >= 2 then
-                            Points = table.clone(RetryResult)
-                        end
-                    end
+                if IsSnapOk and typeof(SnappedPos) == "Vector3" then
+                    Points = self:TryBuildLanes(Navigation, SnappedPos, TargetPos, false)
                 end
             end
 
             if (not Points or #Points < 2) and Navigation.route then
                 local IsRouteOk, RouteResult = pcall(Navigation.route, StartPos, TargetPos, {
-                    heading = Vector3.zero,
+                    heading = HeadingVec or Vector3.zero,
+                    level = 65535,
                 })
 
                 if IsRouteOk and type(RouteResult) == "table" and #RouteResult >= 2 then
@@ -1094,29 +1259,69 @@ Module:CreateModule("AutoLevel", function(Module)
             end
         end
 
-        if not Points or #Points == 0 then
-            Points = { TargetPos }
-        elseif (Points[ #Points ] - TargetPos).Magnitude > 4 then
-            table.insert(Points, TargetPos)
-        end
+        if Points and #Points >= 2 then
+            self.HasRoadRoute = true
 
-        local StartIndex = 1
-
-        while StartIndex < #Points do
-            local Point = Points[ StartIndex ]
-            local Dist = Vector2.new(Point.X - StartPos.X, Point.Z - StartPos.Z).Magnitude
-
-            if Dist > 16 then
-                break
+            if (Points[ #Points ] - TargetPos).Magnitude > 4 then
+                table.insert(Points, TargetPos)
             end
-
-            StartIndex += 1
+        else
+            self.HasRoadRoute = false
+            Points = { TargetPos }
         end
 
         self.RoutePoints = Points
-        self.RouteIndex = StartIndex
+        self.RouteIndex = 1
         self.RouteTarget = TargetPos
         self.RouteBuiltClock = os.clock()
+    end
+
+    function AutoLevel:FindNearestAndLookAhead(RootPos, LookAheadDist)
+        local Points = self.RoutePoints
+
+        if not Points or #Points == 0 then
+            return nil, false
+        end
+
+        local Count = #Points
+        local SearchStart = math.max(1, self.RouteIndex - 2)
+        local SearchEnd = math.min(Count, self.RouteIndex + 40)
+        local NearestIdx = SearchStart
+        local MinDist = math.huge
+
+        for Index = SearchStart, SearchEnd do
+            local Point = Points[ Index ]
+            local Dist = Vector2.new(Point.X - RootPos.X, Point.Z - RootPos.Z).Magnitude
+
+            if Dist < MinDist then
+                MinDist = Dist
+                NearestIdx = Index
+            end
+        end
+
+        self.RouteIndex = NearestIdx
+
+        if self.HasRoadRoute and MinDist > 55 then
+            return nil, true
+        end
+
+        local AccumDist = 0
+        local PrevPoint = Points[ NearestIdx ]
+
+        for Index = NearestIdx + 1, Count do
+            local NextPoint = Points[ Index ]
+            local SegLen = Vector2.new(NextPoint.X - PrevPoint.X, NextPoint.Z - PrevPoint.Z).Magnitude
+
+            if AccumDist + SegLen >= LookAheadDist then
+                local Alpha = SegLen > 0.05 and (LookAheadDist - AccumDist) / SegLen or 1
+                return PrevPoint:Lerp(NextPoint, math.clamp(Alpha, 0, 1)), false
+            end
+
+            AccumDist += SegLen
+            PrevPoint = NextPoint
+        end
+
+        return Points[ Count ], false
     end
 
     function AutoLevel:DriveToward(Car, Root, TargetPos, ShouldStop)
@@ -1133,46 +1338,44 @@ Module:CreateModule("AutoLevel", function(Module)
             or not self.RouteTarget
             or (self.RouteTarget - TargetPos).Magnitude > 12
             or self.RouteIndex > #self.RoutePoints
-            or Now - self.RouteBuiltClock > 8
+            or (not self.HasRoadRoute and Now - self.RouteBuiltClock > 1.5)
+            or (Now - self.RouteBuiltClock > 20)
 
         if NeedRebuild then
-            self:BuildRoute(Root.Position, TargetPos)
+            self:BuildRoute(Root.Position, TargetPos, Root.CFrame.LookVector)
         end
 
-        while self.RouteIndex < #self.RoutePoints do
-            local Point = self.RoutePoints[ self.RouteIndex ]
-            local DistToPoint = Vector2.new(Point.X - Root.Position.X, Point.Z - Root.Position.Z).Magnitude
+        local RCDrive = shared.RCDrive
+        local SpeedMps = RCDrive and RCDrive.phys and RCDrive.phys.v and RCDrive.phys.v.Magnitude or 0
+        local SpeedKmh = SpeedMps * 3.6
+        local LookAheadDist = math.clamp(SpeedMps * 0.85, 24, 52)
+        local Waypoint, IsOffRoute = self:FindNearestAndLookAhead(Root.Position, LookAheadDist)
 
-            if DistToPoint > 18 then
-                break
-            end
-
-            self.RouteIndex += 1
+        if IsOffRoute then
+            self:BuildRoute(Root.Position, TargetPos, Root.CFrame.LookVector)
+            Waypoint = self:FindNearestAndLookAhead(Root.Position, LookAheadDist)
         end
 
-        local Waypoint = self.RoutePoints[ self.RouteIndex ] or TargetPos
+        Waypoint = Waypoint or TargetPos
         local Delta = Vector3.new(Waypoint.X - Root.Position.X, 0, Waypoint.Z - Root.Position.Z)
         local Dir = Delta.Magnitude > 0.05 and Delta.Unit or Root.CFrame.LookVector
         local LocalDir = Root.CFrame:VectorToObjectSpace(Dir)
         local DotForward = -LocalDir.Z
+        local SteerSign = LocalDir.X >= 0 and -1 or 1
+        local Steer = 0
 
-        local RawSteer = 0
-
-        if DotForward < 0.996 then
-            RawSteer = math.clamp(math.abs(LocalDir.X) * 1.5, 0.25, 1)
+        if DotForward <= 0.45 then
+            Steer = SteerSign
+        elseif DotForward < 0.997 then
+            Steer = SteerSign * math.clamp(math.abs(LocalDir.X) * 1.8, 0.25, 1)
         end
 
-        local Steer = LocalDir.X > 0 and -RawSteer or RawSteer
-        local RCDrive = shared.RCDrive
-        local SpeedMps = RCDrive and RCDrive.phys and RCDrive.phys.v and RCDrive.phys.v.Magnitude or 0
-        local SpeedKmh = SpeedMps * 3.6
-
-        if not self.LastMovePos or (Root.Position - self.LastMovePos).Magnitude > 3 then
+        if not self.LastMovePos or (Root.Position - self.LastMovePos).Magnitude > 2.5 then
             self.LastMovePos = Root.Position
             self.LastMoveClock = Now
-        elseif Now - self.LastMoveClock > 3.5 then
-            self.ReverseUntil = Now + 1.1
-            self.ReverseSteer = Steer >= 0 and -1 or 1
+        elseif Now - self.LastMoveClock > 2.2 then
+            self.ReverseUntil = Now + 1.2
+            self.ReverseSteer = -SteerSign
             self.RouteTarget = nil
             self.LastMoveClock = Now
             Car:SetAttribute("AutoThrottle", 0)
@@ -1182,22 +1385,49 @@ Module:CreateModule("AutoLevel", function(Module)
         end
 
         local DistanceToTarget = Vector2.new(TargetPos.X - Root.Position.X, TargetPos.Z - Root.Position.Z).Magnitude
+
+        if DotForward < -0.25 and DistanceToTarget > 35 then
+            if SpeedKmh > 15 then
+                Car:SetAttribute("AutoThrottle", 0)
+                Car:SetAttribute("AutoBrake", 1)
+                Car:SetAttribute("AutoSteer", SteerSign)
+                return
+            elseif Now >= self.NextUturnClock then
+                self.ReverseUntil = Now + 0.95
+                self.ReverseSteer = -SteerSign
+                self.NextUturnClock = Now + 2.5
+                Car:SetAttribute("AutoThrottle", 0)
+                Car:SetAttribute("AutoBrake", 1)
+                Car:SetAttribute("AutoSteer", self.ReverseSteer)
+                return
+            end
+        end
+
         local Throttle = 1
         local Brake = 0
 
-        if DotForward < 0 and SpeedKmh > 25 then
-            Throttle = 0
-            Brake = 0.8
-        elseif DotForward < 0.65 and SpeedKmh > 60 then
-            Throttle = 0.35
-            Brake = 0.15
+        if DotForward < 0.55 then
+            if SpeedKmh > 42 then
+                Throttle = 0
+                Brake = 0.65
+            elseif SpeedKmh > 35 then
+                Throttle = 0
+                Brake = 0
+            else
+                Throttle = 0.55
+            end
+        elseif DotForward < 0.85 and SpeedKmh > 75 then
+            Throttle = 0.25
         end
 
-        if ShouldStop and DistanceToTarget < 32 then
-            if SpeedKmh > 25 then
+        if ShouldStop then
+            if DistanceToTarget < 24 and SpeedKmh > 18 then
                 Throttle = 0
-                Brake = 0.7
-            else
+                Brake = 0.8
+            elseif DistanceToTarget < 40 and SpeedKmh > 35 then
+                Throttle = 0
+                Brake = 0.65
+            elseif DistanceToTarget < 24 then
                 Throttle = 0.35
                 Brake = 0
             end
@@ -1778,10 +2008,15 @@ end
 local LevelTab = Plugins:CreateTab({ "Auto Level", "Leveling Lv 1-25", 113055182645565 }) do
     LevelTab:Section("Leveling Settings", function(Section)
         Plugins:SetDefault("AutoLevel", true)
+        Plugins:SetDefault("NoClip", true)
         Plugins:SetDefault("MoveMode", "AutoDrive")
         Plugins:SetDefault("TargetMaxLevel", 25)
         Plugins:SetDefault("Lv1_13_Npc", "Auto (Delix / Doyoung)")
         Plugins:SetDefault("Lv18_25_Npc", "Auto (18->20)")
+
+        Queue:CreateOption("NoClip", function()
+            AutoLevel:SyncNoClip()
+        end, 0.2)
 
         Queue:CreateOption("AutoLevel", function()
             if AutoLevel:ProcessLeveling() then
@@ -1799,6 +2034,14 @@ local LevelTab = Plugins:CreateTab({ "Auto Level", "Leveling Lv 1-25", 113055182
             "Automatically farm Road Fight and Quests after skipping tutorial",
         }, "AutoLevel", function(Value)
             Settings[ "AutoLevel" ] = Value
+        end)
+
+        Plugins:Toggle(Section, {
+            "Drive Through Cars & Walls",
+            "Disable car, traffic, and building collisions while keeping road ground",
+        }, "NoClip", function(Value)
+            Settings[ "NoClip" ] = Value
+            AutoLevel:SyncNoClip()
         end)
 
         Plugins:Dropdown(Section, "Move Mode", {
