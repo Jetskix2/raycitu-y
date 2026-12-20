@@ -943,10 +943,6 @@ Module:CreateModule("AutoLevel", function(Module)
         self.LastActionClock = os.clock()
     end
 
-    function AutoLevel:IsAutoDriveMode()
-        return (Settings.MoveMode or "Teleport") == "AutoDrive"
-    end
-
     function AutoLevel:IsBlockingScreenOpen()
         if LocalPlayer:GetAttribute("RaycityLoadingBusy") == true then
             return true
@@ -1021,30 +1017,6 @@ Module:CreateModule("AutoLevel", function(Module)
         end
     end
 
-    function AutoLevel:SetCarVelocity(Root, SpeedKmh, ShouldStop)
-        local RCDrive = shared.RCDrive
-
-        if not RCDrive or not RCDrive.phys then
-            return
-        end
-
-        if ShouldStop then
-            RCDrive.phys.v = Vector3.zero
-            RCDrive.phys.w = Vector3.zero
-            return
-        end
-
-        if SpeedKmh and SpeedKmh > 0 then
-            local TargetMps = math.max(SpeedKmh / 3.6 + 15, 25)
-            local Forward = Root.CFrame.LookVector
-            local Horiz = Vector3.new(Forward.X, 0, Forward.Z)
-
-            if Horiz.Magnitude > 0.01 then
-                RCDrive.phys.v = Horiz.Unit * TargetMps
-            end
-        end
-    end
-
     function AutoLevel:ClearDriveInputs(Car)
         if not Car then
             return
@@ -1061,12 +1033,25 @@ Module:CreateModule("AutoLevel", function(Module)
         if Car:GetAttribute("AutoSteer") ~= nil then
             Car:SetAttribute("AutoSteer", nil)
         end
+    end
+
+    function AutoLevel:ApplyStopBrakes(Car)
+        if not Car then
+            return false
+        end
 
         local RCDrive = shared.RCDrive
+        local SpeedKmh = (RCDrive and RCDrive.phys and RCDrive.phys.v and RCDrive.phys.v.Magnitude or 0) * 3.6
 
-        if RCDrive and RCDrive.phys then
-            RCDrive.phys.aiSteer = false
+        if SpeedKmh > 18 then
+            Car:SetAttribute("AutoThrottle", 0)
+            Car:SetAttribute("AutoBrake", 1)
+            Car:SetAttribute("AutoSteer", 0)
+            return true
         end
+
+        self:ClearDriveInputs(Car)
+        return false
     end
 
     function AutoLevel:BuildRoute(StartPos, TargetPos)
@@ -1208,18 +1193,14 @@ Module:CreateModule("AutoLevel", function(Module)
             Brake = 0.15
         end
 
-        if ShouldStop and DistanceToTarget < 28 then
-            if SpeedKmh > 30 then
+        if ShouldStop and DistanceToTarget < 32 then
+            if SpeedKmh > 25 then
                 Throttle = 0
-                Brake = 0.6
+                Brake = 0.7
             else
                 Throttle = 0.35
                 Brake = 0
             end
-        end
-
-        if RCDrive and RCDrive.phys then
-            RCDrive.phys.aiSteer = true
         end
 
         Car:SetAttribute("AutoThrottle", Throttle)
@@ -1238,57 +1219,13 @@ Module:CreateModule("AutoLevel", function(Module)
 
         if Distance <= 10 then
             if ShouldStop then
-                self:ClearDriveInputs(Car)
+                self:ApplyStopBrakes(Car)
             end
 
-            self:SetCarVelocity(Root, MinSpeedKmh, ShouldStop)
             return true
         end
 
-        if self:IsAutoDriveMode() then
-            self:DriveToward(Car, Root, TargetPos, ShouldStop)
-            return false
-        end
-
-        self:ClearDriveInputs(Car)
-
-        local LookDir = Vector3.new(TargetPos.X - Root.Position.X, 0, TargetPos.Z - Root.Position.Z)
-
-        if LookDir.Magnitude < 0.05 then
-            LookDir = Root.CFrame.LookVector
-        else
-            LookDir = LookDir.Unit
-        end
-
-        local SpawnPos = TargetPos + Vector3.new(0, 2, 0)
-
-        if not ShouldStop and MinSpeedKmh and MinSpeedKmh > 0 then
-            SpawnPos = TargetPos - LookDir * 8 + Vector3.new(0, 2, 0)
-        end
-
-        local TargetCFrame = CFrame.lookAt(SpawnPos, SpawnPos + LookDir)
-        local RCDrive = shared.RCDrive
-
-        if Distance > 900 and RCDrive and type(RCDrive.teleport) == "function" then
-            pcall(RCDrive.teleport, TargetCFrame)
-            task.wait(0.25)
-        else
-            pcall(Car.PivotTo, Car, TargetCFrame)
-        end
-
-        local UpdatedCar, UpdatedRoot = self:GetCarAndRoot()
-
-        if UpdatedRoot then
-            local WaitStart = os.clock()
-
-            while UpdatedRoot.Anchored and os.clock() - WaitStart < 4 do
-                task.wait(0.1)
-            end
-
-            self:SetCarVelocity(UpdatedRoot, MinSpeedKmh, ShouldStop)
-        end
-
-        self:MarkAction()
+        self:DriveToward(Car, Root, TargetPos, ShouldStop)
         return false
     end
 
@@ -1363,7 +1300,7 @@ Module:CreateModule("AutoLevel", function(Module)
                 return true
             end
 
-            if os.clock() - self.BoardingStartedClock > 1.5 and self:IsCooldownReady(1.0) then
+            if os.clock() - self.BoardingStartedClock > 2.2 and self:IsCooldownReady(1.0) then
                 local QuestRequest = self:GetQuestRequest()
 
                 if QuestRequest then
@@ -1386,16 +1323,7 @@ Module:CreateModule("AutoLevel", function(Module)
             return true
         end
 
-        if not self:IsAutoDriveMode() and not self:IsCooldownReady(0.45) then
-            return true
-        end
-
-        local IsAtDest = self:MoveToPosition(TargetPos, ShouldStop, MinSpeedKmh)
-
-        if IsAtDest then
-            task.wait(0.25)
-        end
-
+        self:MoveToPosition(TargetPos, ShouldStop, MinSpeedKmh)
         return true
     end
 
@@ -1426,12 +1354,14 @@ Module:CreateModule("AutoLevel", function(Module)
 
         local Distance = Vector2.new(NpcPos.X - Root.Position.X, NpcPos.Z - Root.Position.Z).Magnitude
 
-        if Distance > 20 then
+        if Distance > 18 then
             self:MoveToPosition(NpcPos, true, 0)
             return true
         end
 
-        self:ClearDriveInputs(Car)
+        if self:ApplyStopBrakes(Car) then
+            return true
+        end
 
         if not self:IsCooldownReady(0.8) then
             return true
@@ -1573,12 +1503,14 @@ Module:CreateModule("AutoLevel", function(Module)
             if os.clock() >= NextAllowed then
                 local Distance = Vector2.new(Candidate.Position.X - Root.Position.X, Candidate.Position.Z - Root.Position.Z).Magnitude
 
-                if Distance > 20 then
+                if Distance > 18 then
                     self:MoveToPosition(Candidate.Position, true, 0)
                     return true
                 end
 
-                self:ClearDriveInputs(Car)
+                if self:ApplyStopBrakes(Car) then
+                    return true
+                end
 
                 if not self:IsCooldownReady(0.8) then
                     return true
@@ -1846,7 +1778,7 @@ end
 local LevelTab = Plugins:CreateTab({ "Auto Level", "Leveling Lv 1-25", 113055182645565 }) do
     LevelTab:Section("Leveling Settings", function(Section)
         Plugins:SetDefault("AutoLevel", true)
-        Plugins:SetDefault("MoveMode", "Teleport")
+        Plugins:SetDefault("MoveMode", "AutoDrive")
         Plugins:SetDefault("TargetMaxLevel", 25)
         Plugins:SetDefault("Lv1_13_Npc", "Auto (Delix / Doyoung)")
         Plugins:SetDefault("Lv18_25_Npc", "Auto (18->20)")
@@ -1870,7 +1802,6 @@ local LevelTab = Plugins:CreateTab({ "Auto Level", "Leveling Lv 1-25", 113055182
         end)
 
         Plugins:Dropdown(Section, "Move Mode", {
-            "Teleport",
             "AutoDrive",
         }, "MoveMode", function(Value)
             Settings[ "MoveMode" ] = Value
