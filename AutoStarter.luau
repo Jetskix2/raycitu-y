@@ -83,7 +83,15 @@ Module:CreateModule("AutoStarter", function(Module)
         end
 
         if firesignal then
-            firesignal(Button.Activated)
+            pcall(firesignal, Button.Activated)
+            return true
+        end
+
+        if getconnections then
+            for Index, Connection in getconnections(Button.Activated) do
+                pcall(Connection.Fire, Connection)
+            end
+
             return true
         end
 
@@ -808,7 +816,7 @@ Module:CreateModule("AutoLevel", function(Module)
             return true
         end
 
-        for Index, GuiName in { "RaycityEntryChannel", "RaycityStarterGui", "RaycityTutorial" } do
+        for Index, GuiName in { "RaycityCutscene", "RaycityEntryChannel", "RaycityStarterGui", "RaycityTutorial" } do
             local Gui = PlayerGui:FindFirstChild(GuiName)
 
             if Gui and Gui:IsA("ScreenGui") and Gui.Enabled then
@@ -835,11 +843,17 @@ Module:CreateModule("AutoLevel", function(Module)
         if QuestUi then
             local Offer = QuestUi:FindFirstChild("MissionOffer")
 
-            if Offer and Offer.Visible and firesignal then
+            if Offer and Offer.Visible then
                 local AcceptBtn = Offer:FindFirstChild("Accept", true)
 
                 if AcceptBtn and AcceptBtn:IsA("GuiButton") then
-                    firesignal(AcceptBtn.Activated)
+                    if firesignal then
+                        pcall(firesignal, AcceptBtn.Activated)
+                    elseif getconnections then
+                        for Index, Connection in getconnections(AcceptBtn.Activated) do
+                            pcall(Connection.Fire, Connection)
+                        end
+                    end
                 end
             end
         end
@@ -1353,7 +1367,7 @@ local Window = Plugins:Window(Queue, {
     "Auto Starter & Level",
 })
 
-Window:Community()
+Plugins:Community()
 
 local MainTab = Plugins:CreateTab({ "Main", "Auto Starter Setup", 101184880550364 }) do
     MainTab:Section("Automation", function(Section)
@@ -1362,25 +1376,25 @@ local MainTab = Plugins:CreateTab({ "Main", "Auto Starter Setup", 10118488055036
         Plugins:SetDefault("AutoStarter", true)
         Plugins:SetDefault("AutoSkipTutorial", true)
 
-        Queue:CreateOption("Auto Skip Cutscene", function()
+        Queue:CreateOption("AutoSkipCutscene", function()
             if AutoStarter:ProcessCutscene() then
                 return true
             end
         end)
 
-        Queue:CreateOption("Auto Skip Tutorial", function()
+        Queue:CreateOption("AutoSkipTutorial", function()
             if AutoStarter:ProcessTutorial() then
                 return true
             end
         end)
 
-        Queue:CreateOption("Auto Select Channel", function()
+        Queue:CreateOption("AutoChannel", function()
             if AutoStarter:ProcessChannel() then
                 return true
             end
         end)
 
-        Queue:CreateOption("Auto Starter Setup", function()
+        Queue:CreateOption("AutoStarter", function()
             if AutoStarter:ProcessStarter() then
                 return true
             end
@@ -1477,7 +1491,7 @@ local LevelTab = Plugins:CreateTab({ "Auto Level", "Leveling Lv 1-25", 113055182
         Plugins:SetDefault("Lv1_13_Npc", "Auto (Delix / Doyoung)")
         Plugins:SetDefault("Lv18_25_Npc", "Auto (18->20)")
 
-        Queue:CreateOption("Auto Level", function()
+        Queue:CreateOption("AutoLevel", function()
             if AutoLevel:ProcessLeveling() then
                 return true
             end
@@ -1522,6 +1536,6 @@ local LevelTab = Plugins:CreateTab({ "Auto Level", "Leveling Lv 1-25", 113055182
     end)
 end
 
-Window:Managers()
+Plugins:Managers()
 
 Queue:StartQueue()
